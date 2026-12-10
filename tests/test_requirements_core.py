@@ -1,10 +1,11 @@
 import asyncio
+from logging import ERROR, WARNING
 import pytest
 from packaging.version import parse as parse_version
 from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 
 
-from ceph_devstack import config, requirements
+from ceph_devstack import config, requirements, VERBOSE
 from tests.requirement_mocks import fail, passing_requirements
 
 
@@ -51,6 +52,69 @@ class TestRequirement:
             result = await req.evaluate()
             mock_check.assert_called_once()
             assert result is True
+
+
+def messages(caplog, level):
+    return [r.getMessage() for r in caplog.records if r.levelno == level]
+
+
+class TestRequirementLogging:
+    @pytest.fixture(autouse=True)
+    def setup(self, caplog):
+        caplog.set_level(VERBOSE)
+        config.setdefault("args", {})["fix"] = False
+
+    async def test_plain_requirement_failure_says_why(self, caplog):
+        # Requirements without a fix used to fail without printing anything.
+        req = requirements.PodmanGraphDriver()
+        info = {"store": {"graphDriverName": "vfs", "configFile": "storage.conf"}}
+        with patch.object(req.host, "podman_info", return_value=info):
+            assert await req.evaluate() is False
+        (error,) = messages(caplog, ERROR)
+        assert "'vfs'" in error
+
+    async def test_probe_failure_logs_no_error(self, caplog):
+        # PodmanVersion("5.0") failing only decides whether to check for the
+        # DNS plugin; it isn't a problem by itself.
+        req = requirements.PodmanVersion("5.0")
+        info = {"version": {"Version": "4.9.3"}}
+        with patch.object(req.host, "podman_info", return_value=info):
+            assert await req.evaluate() is False
+        assert messages(caplog, ERROR) == messages(caplog, WARNING) == []
+
+    async def test_kernel_overlay_logs_warning(self, caplog):
+        # Not fatal: doctor falls back to fuse-overlayfs.
+        req = requirements.KernelVersionForOverlay()
+        with patch.object(
+            req.host, "kernel_version", return_value=parse_version("5.4")
+        ):
+            assert await req.evaluate() is False
+        assert messages(caplog, ERROR) == []
+        (warning,) = messages(caplog, WARNING)
+        assert "5.12" in warning
+
+    async def test_no_fix_cmd_omits_try(self, caplog):
+        class NoFix(requirements.FixableRequirement):
+            suggest_msg = "no crun"
+            fix_cmd: list = []
+
+        req = NoFix()
+        with patch.object(req, "check", return_value=False):
+            await req.evaluate()
+        assert messages(caplog, ERROR) == ["no crun"]
+
+    async def test_podman_missing_reported_once(self, caplog):
+        req = requirements.PodmanPlatform()
+        with (
+            patch.object(req.host, "podman_info", side_effect=FileNotFoundError),
+            patch(
+                "ceph_devstack.host.Host.os_type",
+                new_callable=PropertyMock,
+                return_value="darwin",
+            ),
+        ):
+            assert await req.evaluate() is False
+        assert messages(caplog, ERROR) == ["podman not found. Try: brew install podman"]
 
 
 class TestFixableRequirement:

@@ -1,3 +1,4 @@
+import logging
 import shlex
 
 from packaging.version import parse as parse_version, Version
@@ -10,9 +11,20 @@ from ceph_devstack.host import Host, host, local_host
 class Requirement:
     host: Host = host
     check_cmd: List[str]
+    suggest_msg: str
+    # Level for suggest_msg. Use WARNING for checks whose failure has a
+    # fallback and so isn't fatal on its own.
+    suggest_level: int = logging.ERROR
 
     async def evaluate(self) -> bool:
-        return await self.check()
+        if await self.check():
+            return True
+        await self.suggest()
+        return False
+
+    async def suggest(self):
+        if msg := getattr(self, "suggest_msg", None):
+            logger.log(self.suggest_level, msg)
 
     async def check(self) -> bool:
         proc = await self.host.arun(self.check_cmd)
@@ -21,7 +33,6 @@ class Requirement:
 
 class FixableRequirement(Requirement):
     fix_cmd: List[str]
-    suggest_msg: str
 
     async def evaluate(self) -> bool:
         if await self.check() is True:
@@ -33,8 +44,11 @@ class FixableRequirement(Requirement):
             return False
 
     async def suggest(self):
-        if hasattr(self, "suggest_msg"):
-            logger.error(f"{self.suggest_msg}. Try: {shlex.join(self.fix_cmd)}")
+        if not (msg := getattr(self, "suggest_msg", None)):
+            return
+        if self.fix_cmd:
+            msg = f"{msg}. Try: {shlex.join(self.fix_cmd)}"
+        logger.log(self.suggest_level, msg)
 
     async def fix(self) -> bool:
         assert self.fix_cmd, "Attempted to fix without a fix command"
@@ -66,7 +80,6 @@ class PodmanPlatform(LocalFixableRequirement):
             await self.host.podman_info()
             return True
         except FileNotFoundError:
-            logger.error("podman not found. Try: dnf install podman")
             return False
 
 
@@ -108,6 +121,9 @@ class PodmanGraphDriver(Requirement):
 
 
 class KernelVersionForOverlay(Requirement):
+    # Without native overlay support we fall back to fuse-overlayfs.
+    suggest_level = logging.WARNING
+
     async def check(self):
         kernel_version = self.host.kernel_version()
         version_for_overlay = Version("5.12")
