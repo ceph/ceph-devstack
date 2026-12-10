@@ -123,23 +123,26 @@ class CephDevStack:
             )
 
     async def check_requirements(self):
-        result = True
+        # Evaluate every independent check rather than stopping at the first
+        # failure, so one run reports everything that's wrong.
+        results = []
 
-        result = has_sudo = await HasSudo().evaluate()
-        result = result and await LoopControlDeviceExists().evaluate()
-        result = result and await LoopControlDeviceWriteable().evaluate()
+        results.append(has_sudo := await HasSudo().evaluate())
+        if loop_control_exists := await LoopControlDeviceExists().evaluate():
+            results.append(await LoopControlDeviceWriteable().evaluate())
+        results.append(loop_control_exists)
 
         # Check for SELinux being enabled and Enforcing; then check for the
         # presence of our module. If necessary, inform the user and instruct
-        # them how to build and install.
+        # them how to build and install. The check itself needs sudo.
         if has_sudo and await host.selinux_enforcing():
-            result = result and await SELinuxModule().evaluate()
+            results.append(await SELinuxModule().evaluate())
 
         for name, obj in config["containers"].items():
             if (repo := obj.get("repo")) and not host.path_exists(repo):
-                result = False
+                results.append(False)
                 logger.error(f"Repo for {name} not found at {repo}")
-        return result
+        return all(results)
 
     async def apply(self, action):
         return await getattr(self, action)()
