@@ -1,4 +1,5 @@
 import asyncio
+import subprocess
 from logging import ERROR, WARNING
 import pytest
 from packaging.version import parse as parse_version
@@ -180,6 +181,48 @@ class TestFixableRequirement:
             asyncio.run(req.fix())
 
 
+class TestBuiltinCmd:
+    """Shell builtins must run through bash, not as programs: `command` has
+    no binary on Ubuntu, and uutils' /usr/bin/test (Ubuntu 26.10) ignored
+    supplementary groups for -r/-w/-x."""
+
+    @pytest.mark.parametrize(
+        "args,rc",
+        [
+            [("test", "-e", "/dev/null"), 0],
+            [("command", "-v", "bash"), 0],
+            [("command", "-v", "no-such-command-xyz"), 1],
+            # args with spaces and shell metacharacters reach the builtin intact
+            [("test", "-n", "a b; exit 0"), 0],
+            [("test", "-z", "$(echo hi)"), 1],
+        ],
+    )
+    def test_runs_builtin(self, args, rc):
+        cmd = requirements.builtin_cmd(*args)
+        assert subprocess.run(cmd, capture_output=True).returncode == rc
+
+    def test_no_requirement_execs_a_builtin(self):
+        import ceph_devstack.resources.ceph.requirements  # noqa: F401
+
+        def subclasses(cls):
+            for sub in cls.__subclasses__():
+                yield sub
+                yield from subclasses(sub)
+
+        with patch(
+            "ceph_devstack.host.Host.os_type",
+            new_callable=PropertyMock,
+            return_value="ubuntu",
+        ):
+            for cls in set(subclasses(requirements.Requirement)):
+                if not cls.__module__.startswith("ceph_devstack."):
+                    continue
+                # Skip __init__: some need arguments, none set check_cmd.
+                cmd = getattr(object.__new__(cls), "check_cmd", None)
+                if cmd:
+                    assert cmd[0] not in ("test", "[", "command"), cls.__name__
+
+
 class TestLocalRequirement:
     @pytest.fixture(scope="class")
     @classmethod
@@ -330,7 +373,9 @@ class TestFuseOverlayfsPresence:
         return requirements.FuseOverlayfsPresence
 
     def test_fuse_overlayfs_presence_check_cmd(self, req):
-        assert req.check_cmd == ["command", "-v", "fuse-overlayfs"]
+        assert req.check_cmd == requirements.builtin_cmd(
+            "command", "-v", "fuse-overlayfs"
+        )
 
     def test_fuse_overlayfs_presence_fix_cmd(self, req):
         assert req.fix_cmd == ["sudo", "dnf", "install", "-y", "fuse-overlayfs"]
@@ -411,7 +456,9 @@ class TestPodmanDNSPluginInit:
         ) as MockHost:
             MockHost.return_value = os_type
             req = cls()
-            assert req.check_cmd == ["test", "-x", dns_plugin_path]
+            assert req.check_cmd == requirements.builtin_cmd(
+                "test", "-x", dns_plugin_path
+            )
 
 
 class TestAppArmorProfile:
@@ -421,7 +468,9 @@ class TestAppArmorProfile:
         return requirements.AppArmorProfile
 
     def test_apparmor_profile_check_cmd(self, req):
-        assert req.check_cmd == ["test", "-f", "/etc/apparmor.d/local/unix-chkpwd"]
+        assert req.check_cmd == requirements.builtin_cmd(
+            "test", "-f", "/etc/apparmor.d/local/unix-chkpwd"
+        )
 
     def test_apparmor_profile_fix_cmd(self, req):
         assert req.fix_cmd[-1].endswith("&& systemctl reload apparmor")
