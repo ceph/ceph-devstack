@@ -4,7 +4,7 @@ import shlex
 from packaging.version import parse as parse_version, Version
 from typing import List
 
-from ceph_devstack import config, logger
+from ceph_devstack import config, logger, VERBOSE
 from ceph_devstack.host import Host, host, local_host
 
 
@@ -16,7 +16,16 @@ class Requirement:
     # fallback and so isn't fatal on its own.
     suggest_level: int = logging.ERROR
 
+    @property
+    def label(self) -> str:
+        return type(self).__name__
+
     async def evaluate(self) -> bool:
+        result = await self._evaluate()
+        logger.log(VERBOSE, f"{self.label}: {'passed' if result else 'failed'}")
+        return result
+
+    async def _evaluate(self) -> bool:
         if await self.check():
             return True
         await self.suggest()
@@ -34,7 +43,7 @@ class Requirement:
 class FixableRequirement(Requirement):
     fix_cmd: List[str]
 
-    async def evaluate(self) -> bool:
+    async def _evaluate(self) -> bool:
         if await self.check() is True:
             return True
         if config["args"].get("fix", False):
@@ -168,6 +177,10 @@ class PodmanVersion(Requirement):
         self.required_version = parse_version(version)
         self.msg = msg
 
+    @property
+    def label(self) -> str:
+        return f"{super().label}(>={self.required_version})"
+
     async def check(self):
         podman_info = await self.host.podman_info()
         podman_version = parse_version(podman_info["version"]["Version"])
@@ -200,6 +213,10 @@ class SELinuxBoolean(FixableRequirement):
         self.fix_cmd = ["sudo", "setsebool", "-P", f"{self.boolean_name}=true"]
         self.suggest_msg = f"SELinux boolean '{self.boolean_name}' must be enabled"
 
+    @property
+    def label(self) -> str:
+        return f"{super().label}({self.boolean_name})"
+
     async def check(self):
         return await self.host.check_selinux_bool(self.boolean_name)
 
@@ -210,6 +227,10 @@ class SysctlValue(FixableRequirement):
         self.key = name
         self.min_value = min_value
         self.fix_cmd = ["sudo", "sysctl", f"{name}={min_value}"]
+
+    @property
+    def label(self) -> str:
+        return f"{super().label}({self.key})"
 
     async def check(self):
         current_value = await self.host.get_sysctl_value(self.key)
