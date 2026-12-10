@@ -8,6 +8,17 @@ from ceph_devstack import config, logger, VERBOSE
 from ceph_devstack.host import Host, host, local_host
 
 
+def builtin_cmd(name: str, *args: str) -> List[str]:
+    """Run a shell builtin such as `test` or `command` through bash.
+
+    Don't exec these as programs: Ubuntu has no `command` binary, and its
+    /usr/bin/test (uutils coreutils before 0.13.0, as in Ubuntu 26.10)
+    ignored supplementary groups for -r/-w/-x. bash's builtin test asks the
+    kernel via access(2).
+    """
+    return ["bash", "-c", f'{name} "$@"', name, *args]
+
+
 class Requirement:
     host: Host = host
     check_cmd: List[str]
@@ -250,7 +261,7 @@ class PodmanDNSPlugin(FixableRequirement):
 
     @property
     def check_cmd(self):
-        return ["test", "-x", self.dns_plugin_path]
+        return builtin_cmd("test", "-x", self.dns_plugin_path)
 
     @property
     def fix_cmd(self):
@@ -269,7 +280,7 @@ class PodmanDNSPlugin(FixableRequirement):
 
 
 class FuseOverlayfsPresence(FixableRequirement):
-    check_cmd = ["command", "-v", "fuse-overlayfs"]
+    check_cmd = builtin_cmd("command", "-v", "fuse-overlayfs")
     suggest_msg = "Could not find fuse-overlayfs"
     fix_cmd = ["sudo", "dnf", "install", "-y", "fuse-overlayfs"]
 
@@ -277,7 +288,7 @@ class FuseOverlayfsPresence(FixableRequirement):
 class AppArmorProfile(FixableRequirement):
     _profile_path = "/etc/apparmor.d/local/unix-chkpwd"
     _profile_content = '"capability dac_override,"'
-    check_cmd = ["test", "-f", _profile_path]
+    check_cmd = builtin_cmd("test", "-f", _profile_path)
     suggest_msg = "Did not find required apparmor profile"
     fix_cmd = [
         "sudo",

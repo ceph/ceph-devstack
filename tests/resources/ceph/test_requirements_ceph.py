@@ -3,6 +3,7 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from ceph_devstack import config
+from ceph_devstack.requirements import builtin_cmd
 from ceph_devstack.resources.ceph import CephDevStack
 from tests.requirement_mocks import fail, passing_requirements
 
@@ -58,7 +59,7 @@ class TestLoopControlDeviceExists:
             assert result is False
 
     def test_loop_control_exists_check_cmd(self):
-        assert self.req.check_cmd == ["test", "-e", "/dev/loop-control"]
+        assert self.req.check_cmd == builtin_cmd("test", "-e", "/dev/loop-control")
 
     def test_loop_control_exists_fix_cmd(self):
         assert self.req.fix_cmd == ["sudo", "modprobe", "loop"]
