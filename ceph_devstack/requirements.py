@@ -267,7 +267,7 @@ async def check_requirements():
     podman_overlay_version = "3.10"
     podman_version_overlay = await PodmanVersion(
         podman_overlay_version,
-        "Podman version is too old for rootless native overlayfs (needs {podman_overlay_version})",
+        f"Podman version is too old for rootless native overlayfs (needs {podman_overlay_version})",
     ).evaluate()
     needs_fuse = not (
         await KernelVersionForOverlay().evaluate() and podman_version_overlay
