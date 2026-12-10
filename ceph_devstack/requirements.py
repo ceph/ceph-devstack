@@ -259,9 +259,11 @@ async def check_requirements():
         if not await PodmanMachineRunning().evaluate():
             return False
 
-    result = True
+    # Evaluate every check rather than stopping at the first failure, so one
+    # run reports (or with --fix, fixes) everything that's wrong.
+    results = []
     # kernel and podman versions for native overlay filesystem
-    result = result and await PodmanGraphDriver().evaluate()
+    results.append(await PodmanGraphDriver().evaluate())
     podman_overlay_version = "3.10"
     podman_version_overlay = await PodmanVersion(
         podman_overlay_version,
@@ -272,35 +274,35 @@ async def check_requirements():
     )
     # if not using native overlay, we need fuse-overlayfs
     if needs_fuse:
-        result = result and await FuseOverlayfsPresence().evaluate()
+        results.append(await FuseOverlayfsPresence().evaluate())
 
     # cgroup v2
     if not await CgroupV2().evaluate():
-        result = result and await KernelVersionForCgroupV2().evaluate()
+        results.append(await KernelVersionForCgroupV2().evaluate())
 
     # runtime
-    result = result and await PodmanRuntime().evaluate()
+    results.append(await PodmanRuntime().evaluate())
 
     # SELinux
     if await host.selinux_enforcing():
-        result = result and await SELinuxBoolean("container_manage_cgroup").evaluate()
-        result = result and await SELinuxBoolean("container_use_devices").evaluate()
+        results.append(await SELinuxBoolean("container_manage_cgroup").evaluate())
+        results.append(await SELinuxBoolean("container_use_devices").evaluate())
 
     # AppArmor
     if await host.apparmor_enabled():
-        result = result and await AppArmorProfile().evaluate()
+        results.append(await AppArmorProfile().evaluate())
 
     # podman DNS plugin
     if not await PodmanVersion("5.0").evaluate():
-        result = result and await PodmanDNSPlugin().evaluate()
+        results.append(await PodmanDNSPlugin().evaluate())
 
     # sysctl settings for OSD
-    result = result and await SysctlValue("fs.aio-max-nr", 2097152).evaluate()
-    result = result and await SysctlValue("kernel.pid_max", 4194304).evaluate()
+    results.append(await SysctlValue("fs.aio-max-nr", 2097152).evaluate())
+    results.append(await SysctlValue("kernel.pid_max", 4194304).evaluate())
     # Every nested container gets a session keyring charged to the rootless
     # user; the defaults (200 keys, 20000 bytes) run out with a few
     # cephadm clusters ("crun: join keyctl ...: Disk quota exceeded").
-    result = result and await SysctlValue("kernel.keys.maxkeys", 20000).evaluate()
-    result = result and await SysctlValue("kernel.keys.maxbytes", 2000000).evaluate()
+    results.append(await SysctlValue("kernel.keys.maxkeys", 20000).evaluate())
+    results.append(await SysctlValue("kernel.keys.maxbytes", 2000000).evaluate())
 
-    return result
+    return all(results)
