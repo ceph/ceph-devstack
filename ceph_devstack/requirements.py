@@ -129,7 +129,8 @@ class KernelVersionForCgroupV2(Requirement):
                 f"Kernel version ({kernel_version}) is too old to support cgroup v2 "
                 f"(needs {version_for_cgroup})"
             )
-        return False
+            return False
+        return True
 
 
 class CgroupV2(FixableRequirement):

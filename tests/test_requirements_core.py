@@ -304,6 +304,22 @@ class TestCgroupV2Check:
             assert result is False
 
 
+class TestKernelVersionForCgroupV2:
+    @pytest.fixture(scope="class")
+    @classmethod
+    def cls(self):
+        return requirements.KernelVersionForCgroupV2
+
+    @pytest.mark.parametrize(
+        "version,expected", [["4.14", False], ["4.15", True], ["6.8", True]]
+    )
+    async def test_check(self, req, version, expected):
+        with patch.object(
+            req.host, "kernel_version", return_value=parse_version(version)
+        ):
+            assert await req.check() is expected
+
+
 class TestPodmanDNSPluginInit:
     @pytest.fixture(scope="class")
     @classmethod
