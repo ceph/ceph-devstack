@@ -116,6 +116,13 @@ class TestRequirementLogging:
             assert await req.evaluate() is False
         assert messages(caplog, ERROR) == ["podman not found. Try: brew install podman"]
 
+    @pytest.mark.parametrize("value,word", [[4194304, "passed"], [32768, "failed"]])
+    async def test_logs_result_with_label(self, caplog, value, word):
+        req = requirements.SysctlValue("kernel.pid_max", 4194304)
+        with patch.object(req.host, "get_sysctl_value", return_value=value):
+            await req.evaluate()
+        assert messages(caplog, VERBOSE) == [f"SysctlValue(kernel.pid_max): {word}"]
+
 
 class TestFixableRequirement:
     @pytest.fixture(scope="class")
