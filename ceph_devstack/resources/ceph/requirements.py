@@ -4,7 +4,7 @@ import re
 from subprocess import CalledProcessError
 
 from ceph_devstack import logger, PROJECT_ROOT
-from ceph_devstack.requirements import Requirement, FixableRequirement
+from ceph_devstack.requirements import Requirement, FixableRequirement, builtin_cmd
 
 
 class HasSudo(Requirement):
@@ -14,14 +14,14 @@ class HasSudo(Requirement):
 
 class LoopControlDeviceExists(FixableRequirement):
     device = "/dev/loop-control"
-    check_cmd = ["test", "-e", device]
+    check_cmd = builtin_cmd("test", "-e", device)
     suggest_msg = f"{device} does not exist"
     fix_cmd = ["sudo", "modprobe", "loop"]
 
 
 class LoopControlDeviceWriteable(FixableRequirement):
     device = "/dev/loop-control"
-    check_cmd = ["test", "-w", device]
+    check_cmd = builtin_cmd("test", "-w", device)
     suggest_msg = f"Cannot write to {device}"
 
     async def check(self):

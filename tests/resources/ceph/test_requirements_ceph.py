@@ -3,7 +3,9 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from ceph_devstack import config
+from ceph_devstack.requirements import builtin_cmd
 from ceph_devstack.resources.ceph import CephDevStack
+from tests.requirement_mocks import fail, passing_requirements
 
 from ceph_devstack.resources.ceph.requirements import (
     HasSudo,
@@ -57,7 +59,7 @@ class TestLoopControlDeviceExists:
             assert result is False
 
     def test_loop_control_exists_check_cmd(self):
-        assert self.req.check_cmd == ["test", "-e", "/dev/loop-control"]
+        assert self.req.check_cmd == builtin_cmd("test", "-e", "/dev/loop-control")
 
     def test_loop_control_exists_fix_cmd(self):
         assert self.req.fix_cmd == ["sudo", "modprobe", "loop"]
@@ -227,54 +229,52 @@ class TestSELinuxModuleFixCmd:
 
 
 class TestCephDevStackCheckRequirements:
-    async def test_check_requirements_returns_true_when_all_pass(self):
+    @pytest.fixture
+    def devstack(self):
         devstack = CephDevStack()
-        devstack.service_specs = {}
         config["containers"] = {}
+        return devstack
 
+    @pytest.fixture
+    def mocks(self, devstack):
+        names = [
+            "HasSudo",
+            "LoopControlDeviceExists",
+            "LoopControlDeviceWriteable",
+            "SELinuxModule",
+        ]
         with (
-            patch("ceph_devstack.resources.ceph.HasSudo") as MockHasSudo,
-            patch(
-                "ceph_devstack.resources.ceph.LoopControlDeviceExists"
-            ) as MockLoopCtrl,
-            patch(
-                "ceph_devstack.resources.ceph.LoopControlDeviceWriteable"
-            ) as MockLoopCtrlWrite,
-            patch("ceph_devstack.host.host.selinux_enforcing") as mock_selinux,
+            passing_requirements("ceph_devstack.resources.ceph", names) as mocks,
+            patch("ceph_devstack.host.host.selinux_enforcing", return_value=True),
         ):
-            MockHasSudo.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockLoopCtrl.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockLoopCtrlWrite.return_value = AsyncMock(
-                evaluate=AsyncMock(return_value=True)
-            )
-            mock_selinux.return_value = False
-            result = await devstack.check_requirements()
-            assert result is True
+            yield mocks
 
-    async def test_check_requirements_returns_false_when_repo_missing(self):
-        devstack = CephDevStack()
-        devstack.service_specs = {}
-        config["containers"] = {
-            "custom": {"repo": "/nonexistent/path"},
-        }
+    async def test_returns_true_when_all_pass(self, mocks, devstack):
+        assert await devstack.check_requirements() is True
 
-        with (
-            patch("ceph_devstack.resources.ceph.HasSudo") as MockHasSudo,
-            patch(
-                "ceph_devstack.resources.ceph.LoopControlDeviceExists"
-            ) as MockLoopCtrl,
-            patch(
-                "ceph_devstack.resources.ceph.LoopControlDeviceWriteable"
-            ) as MockLoopCtrlWrite,
-            patch("ceph_devstack.host.host.selinux_enforcing") as mock_selinux,
-            patch("ceph_devstack.host.host.path_exists") as mock_path_exists,
-        ):
-            MockHasSudo.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockLoopCtrl.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockLoopCtrlWrite.return_value = AsyncMock(
-                evaluate=AsyncMock(return_value=True)
-            )
-            mock_selinux.return_value = False
-            mock_path_exists.return_value = False
-            result = await devstack.check_requirements()
-            assert result is False
+    async def test_missing_repo_reported_after_another_failure(
+        self, mocks, devstack, caplog
+    ):
+        fail(mocks["HasSudo"])
+        config["containers"] = {"custom": {"repo": "/nonexistent/path"}}
+        with patch("ceph_devstack.host.host.path_exists", return_value=False):
+            assert await devstack.check_requirements() is False
+        assert "Repo for custom not found at /nonexistent/path" in caplog.text
+
+    async def test_selinux_module_checked_when_loop_control_fails(
+        self, mocks, devstack
+    ):
+        fail(mocks["LoopControlDeviceWriteable"])
+        assert await devstack.check_requirements() is False
+        mocks["SELinuxModule"].return_value.evaluate.assert_called_once()
+
+    async def test_writeable_skipped_when_device_missing(self, mocks, devstack):
+        fail(mocks["LoopControlDeviceExists"])
+        assert await devstack.check_requirements() is False
+        mocks["LoopControlDeviceWriteable"].assert_not_called()
+
+    async def test_loop_control_checked_without_sudo(self, mocks, devstack):
+        fail(mocks["HasSudo"])
+        assert await devstack.check_requirements() is False
+        mocks["LoopControlDeviceWriteable"].return_value.evaluate.assert_called_once()
+        mocks["SELinuxModule"].assert_not_called()

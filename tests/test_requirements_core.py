@@ -1,10 +1,13 @@
 import asyncio
+import subprocess
+from logging import ERROR, WARNING
 import pytest
 from packaging.version import parse as parse_version
 from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 
 
-from ceph_devstack import config, requirements
+from ceph_devstack import config, requirements, VERBOSE
+from tests.requirement_mocks import fail, passing_requirements
 
 
 @pytest.fixture(scope="class")
@@ -50,6 +53,76 @@ class TestRequirement:
             result = await req.evaluate()
             mock_check.assert_called_once()
             assert result is True
+
+
+def messages(caplog, level):
+    return [r.getMessage() for r in caplog.records if r.levelno == level]
+
+
+class TestRequirementLogging:
+    @pytest.fixture(autouse=True)
+    def setup(self, caplog):
+        caplog.set_level(VERBOSE)
+        config.setdefault("args", {})["fix"] = False
+
+    async def test_plain_requirement_failure_says_why(self, caplog):
+        # Requirements without a fix used to fail without printing anything.
+        req = requirements.PodmanGraphDriver()
+        info = {"store": {"graphDriverName": "vfs", "configFile": "storage.conf"}}
+        with patch.object(req.host, "podman_info", return_value=info):
+            assert await req.evaluate() is False
+        (error,) = messages(caplog, ERROR)
+        assert "'vfs'" in error
+
+    async def test_probe_failure_logs_no_error(self, caplog):
+        # PodmanVersion("5.0") failing only decides whether to check for the
+        # DNS plugin; it isn't a problem by itself.
+        req = requirements.PodmanVersion("5.0")
+        info = {"version": {"Version": "4.9.3"}}
+        with patch.object(req.host, "podman_info", return_value=info):
+            assert await req.evaluate() is False
+        assert messages(caplog, ERROR) == messages(caplog, WARNING) == []
+
+    async def test_kernel_overlay_logs_warning(self, caplog):
+        # Not fatal: doctor falls back to fuse-overlayfs.
+        req = requirements.KernelVersionForOverlay()
+        with patch.object(
+            req.host, "kernel_version", return_value=parse_version("5.4")
+        ):
+            assert await req.evaluate() is False
+        assert messages(caplog, ERROR) == []
+        (warning,) = messages(caplog, WARNING)
+        assert "5.12" in warning
+
+    async def test_no_fix_cmd_omits_try(self, caplog):
+        class NoFix(requirements.FixableRequirement):
+            suggest_msg = "no crun"
+            fix_cmd: list = []
+
+        req = NoFix()
+        with patch.object(req, "check", return_value=False):
+            await req.evaluate()
+        assert messages(caplog, ERROR) == ["no crun"]
+
+    async def test_podman_missing_reported_once(self, caplog):
+        req = requirements.PodmanPlatform()
+        with (
+            patch.object(req.host, "podman_info", side_effect=FileNotFoundError),
+            patch(
+                "ceph_devstack.host.Host.os_type",
+                new_callable=PropertyMock,
+                return_value="darwin",
+            ),
+        ):
+            assert await req.evaluate() is False
+        assert messages(caplog, ERROR) == ["podman not found. Try: brew install podman"]
+
+    @pytest.mark.parametrize("value,word", [[4194304, "passed"], [32768, "failed"]])
+    async def test_logs_result_with_label(self, caplog, value, word):
+        req = requirements.SysctlValue("kernel.pid_max", 4194304)
+        with patch.object(req.host, "get_sysctl_value", return_value=value):
+            await req.evaluate()
+        assert messages(caplog, VERBOSE) == [f"SysctlValue(kernel.pid_max): {word}"]
 
 
 class TestFixableRequirement:
@@ -106,6 +179,48 @@ class TestFixableRequirement:
         with pytest.raises(AssertionError):
             await req.fix()
             asyncio.run(req.fix())
+
+
+class TestBuiltinCmd:
+    """Shell builtins must run through bash, not as programs: `command` has
+    no binary on Ubuntu, and uutils' /usr/bin/test (Ubuntu 26.10) ignored
+    supplementary groups for -r/-w/-x."""
+
+    @pytest.mark.parametrize(
+        "args,rc",
+        [
+            [("test", "-e", "/dev/null"), 0],
+            [("command", "-v", "bash"), 0],
+            [("command", "-v", "no-such-command-xyz"), 1],
+            # args with spaces and shell metacharacters reach the builtin intact
+            [("test", "-n", "a b; exit 0"), 0],
+            [("test", "-z", "$(echo hi)"), 1],
+        ],
+    )
+    def test_runs_builtin(self, args, rc):
+        cmd = requirements.builtin_cmd(*args)
+        assert subprocess.run(cmd, capture_output=True).returncode == rc
+
+    def test_no_requirement_execs_a_builtin(self):
+        import ceph_devstack.resources.ceph.requirements  # noqa: F401
+
+        def subclasses(cls):
+            for sub in cls.__subclasses__():
+                yield sub
+                yield from subclasses(sub)
+
+        with patch(
+            "ceph_devstack.host.Host.os_type",
+            new_callable=PropertyMock,
+            return_value="ubuntu",
+        ):
+            for cls in set(subclasses(requirements.Requirement)):
+                if not cls.__module__.startswith("ceph_devstack."):
+                    continue
+                # Skip __init__: some need arguments, none set check_cmd.
+                cmd = getattr(object.__new__(cls), "check_cmd", None)
+                if cmd:
+                    assert cmd[0] not in ("test", "[", "command"), cls.__name__
 
 
 class TestLocalRequirement:
@@ -258,7 +373,9 @@ class TestFuseOverlayfsPresence:
         return requirements.FuseOverlayfsPresence
 
     def test_fuse_overlayfs_presence_check_cmd(self, req):
-        assert req.check_cmd == ["command", "-v", "fuse-overlayfs"]
+        assert req.check_cmd == requirements.builtin_cmd(
+            "command", "-v", "fuse-overlayfs"
+        )
 
     def test_fuse_overlayfs_presence_fix_cmd(self, req):
         assert req.fix_cmd == ["sudo", "dnf", "install", "-y", "fuse-overlayfs"]
@@ -304,6 +421,22 @@ class TestCgroupV2Check:
             assert result is False
 
 
+class TestKernelVersionForCgroupV2:
+    @pytest.fixture(scope="class")
+    @classmethod
+    def cls(self):
+        return requirements.KernelVersionForCgroupV2
+
+    @pytest.mark.parametrize(
+        "version,expected", [["4.14", False], ["4.15", True], ["6.8", True]]
+    )
+    async def test_check(self, req, version, expected):
+        with patch.object(
+            req.host, "kernel_version", return_value=parse_version(version)
+        ):
+            assert await req.check() is expected
+
+
 class TestPodmanDNSPluginInit:
     @pytest.fixture(scope="class")
     @classmethod
@@ -323,7 +456,9 @@ class TestPodmanDNSPluginInit:
         ) as MockHost:
             MockHost.return_value = os_type
             req = cls()
-            assert req.check_cmd == ["test", "-x", dns_plugin_path]
+            assert req.check_cmd == requirements.builtin_cmd(
+                "test", "-x", dns_plugin_path
+            )
 
 
 class TestAppArmorProfile:
@@ -333,7 +468,9 @@ class TestAppArmorProfile:
         return requirements.AppArmorProfile
 
     def test_apparmor_profile_check_cmd(self, req):
-        assert req.check_cmd == ["test", "-f", "/etc/apparmor.d/local/unix-chkpwd"]
+        assert req.check_cmd == requirements.builtin_cmd(
+            "test", "-f", "/etc/apparmor.d/local/unix-chkpwd"
+        )
 
     def test_apparmor_profile_fix_cmd(self, req):
         assert req.fix_cmd[-1].endswith("&& systemctl reload apparmor")
@@ -357,153 +494,76 @@ class TestFixableRequirementSuggestMsg:
         assert req.suggest_msg == "Please fix this"
 
 
+REQUIREMENT_CLASSES = [
+    "PodmanPlatform",
+    "PodmanGraphDriver",
+    "PodmanVersion",
+    "KernelVersionForOverlay",
+    "FuseOverlayfsPresence",
+    "CgroupV2",
+    "KernelVersionForCgroupV2",
+    "PodmanRuntime",
+    "SELinuxBoolean",
+    "AppArmorProfile",
+    "PodmanDNSPlugin",
+    "SysctlValue",
+]
+
+
 class TestCheckRequirements:
-    async def test_check_requirements_returns_false_when_podman_not_platform(self):
-        with patch("ceph_devstack.requirements.PodmanPlatform") as MockPlatform:
-            mock_platform = AsyncMock()
-            mock_platform.evaluate = AsyncMock(return_value=False)
-            MockPlatform.return_value = mock_platform
-            result = await requirements.check_requirements()
-            assert result is False
-            mock_platform.evaluate.assert_called_once()
-
-    async def test_check_requirements_returns_false_on_overlay_failure(self):
+    @pytest.fixture
+    def mocks(self):
+        """Every requirement passes, on a Linux host with SELinux enforcing
+        and AppArmor enabled, so every branch is reachable."""
         with (
-            patch("ceph_devstack.requirements.local_host") as MockLocalHost,
-            patch("ceph_devstack.requirements.PodmanPlatform") as MockPlatform,
-            patch("ceph_devstack.requirements.PodmanGraphDriver") as MockGraph,
-            patch("ceph_devstack.requirements.PodmanVersion") as MockVersion,
-            patch("ceph_devstack.requirements.KernelVersionForOverlay") as MockKernel,
-            patch("ceph_devstack.requirements.CgroupV2") as MockCgroup,
+            patch("ceph_devstack.requirements.local_host") as mock_local_host,
+            patch("ceph_devstack.requirements.host") as mock_host,
+            passing_requirements(
+                "ceph_devstack.requirements", REQUIREMENT_CLASSES
+            ) as mocks,
         ):
-            MockLocalHost.os_type = MagicMock(return_value="centos")
-            MockPlatform.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockGraph.return_value = AsyncMock(evaluate=AsyncMock(return_value=False))
-            MockVersion.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockKernel.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockCgroup.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            result = await requirements.check_requirements()
-            assert result is False
+            mock_local_host.os_type = "centos"
+            mock_host.selinux_enforcing = AsyncMock(return_value=True)
+            mock_host.apparmor_enabled = AsyncMock(return_value=True)
+            yield mocks | {"host": mock_host}
 
-    async def test_check_requirements_returns_true_when_all_pass(self):
-        with (
-            patch("ceph_devstack.requirements.local_host") as MockLocalHost,
-            patch("ceph_devstack.requirements.PodmanPlatform") as MockPlatform,
-            patch("ceph_devstack.requirements.PodmanGraphDriver") as MockGraph,
-            patch("ceph_devstack.requirements.PodmanVersion") as MockVersion,
-            patch("ceph_devstack.requirements.KernelVersionForOverlay") as MockKernel,
-            patch("ceph_devstack.requirements.CgroupV2") as MockCgroup,
-            patch(
-                "ceph_devstack.requirements.KernelVersionForCgroupV2"
-            ) as MockKernelCgroup,
-            patch("ceph_devstack.requirements.PodmanRuntime") as MockRuntime,
-            patch("ceph_devstack.requirements.host.selinux_enforcing") as mock_selinux,
-            patch("ceph_devstack.requirements.SysctlValue") as MockSysctl,
-        ):
-            MockLocalHost.os_type = MagicMock(return_value="centos")
-            MockPlatform.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockGraph.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockVersion.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockKernel.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockCgroup.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockKernelCgroup.return_value = AsyncMock(
-                evaluate=AsyncMock(return_value=True)
-            )
-            MockRuntime.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            mock_selinux.return_value = False
-            MockSysctl.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            result = await requirements.check_requirements()
-            assert result is True
-            checked = [c.args for c in MockSysctl.call_args_list]
-            assert ("kernel.keys.maxkeys", 20000) in checked
-            assert ("kernel.keys.maxbytes", 2000000) in checked
+    async def test_returns_true_when_all_pass(self, mocks):
+        assert await requirements.check_requirements() is True
+        checked = [c.args for c in mocks["SysctlValue"].call_args_list]
+        assert ("kernel.keys.maxkeys", 20000) in checked
+        assert ("kernel.keys.maxbytes", 2000000) in checked
 
-    async def test_check_requirements_returns_false_on_runtime_failure(self):
-        with (
-            patch("ceph_devstack.requirements.local_host") as MockLocalHost,
-            patch("ceph_devstack.requirements.PodmanPlatform") as MockPlatform,
-            patch("ceph_devstack.requirements.PodmanGraphDriver") as MockGraph,
-            patch("ceph_devstack.requirements.PodmanVersion") as MockVersion,
-            patch("ceph_devstack.requirements.KernelVersionForOverlay") as MockKernel,
-            patch("ceph_devstack.requirements.CgroupV2") as MockCgroup,
-            patch(
-                "ceph_devstack.requirements.KernelVersionForCgroupV2"
-            ) as MockKernelCgroup,
-            patch("ceph_devstack.requirements.PodmanRuntime") as MockRuntime,
-            patch("ceph_devstack.requirements.host.selinux_enforcing") as mock_selinux,
-        ):
-            MockLocalHost.os_type = MagicMock(return_value="centos")
-            MockPlatform.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockGraph.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockVersion.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockKernel.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockCgroup.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            mock_kernel_cgroup = AsyncMock()
-            mock_kernel_cgroup.evaluate = AsyncMock(return_value=True)
-            MockKernelCgroup.return_value = mock_kernel_cgroup
-            MockRuntime.return_value = AsyncMock(evaluate=AsyncMock(return_value=False))
-            mock_selinux.return_value = False
-            result = await requirements.check_requirements()
-            assert result is False
+    async def test_stops_when_podman_missing(self, mocks):
+        fail(mocks["PodmanPlatform"])
+        assert await requirements.check_requirements() is False
+        mocks["PodmanGraphDriver"].assert_not_called()
 
-    async def test_check_requirements_returns_false_on_selinux_bool_failure(self):
-        with (
-            patch("ceph_devstack.requirements.local_host") as MockLocalHost,
-            patch("ceph_devstack.requirements.PodmanPlatform") as MockPlatform,
-            patch("ceph_devstack.requirements.PodmanGraphDriver") as MockGraph,
-            patch("ceph_devstack.requirements.PodmanVersion") as MockVersion,
-            patch("ceph_devstack.requirements.KernelVersionForOverlay") as MockKernel,
-            patch("ceph_devstack.requirements.CgroupV2") as MockCgroup,
-            patch(
-                "ceph_devstack.requirements.KernelVersionForCgroupV2"
-            ) as MockKernelCgroup,
-            patch("ceph_devstack.requirements.PodmanRuntime") as MockRuntime,
-            patch("ceph_devstack.requirements.host.selinux_enforcing") as mock_selinux,
-            patch("ceph_devstack.requirements.SELinuxBoolean") as MockSELinuxBoolean,
-        ):
-            MockLocalHost.os_type = MagicMock(return_value="centos")
-            MockPlatform.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockGraph.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockVersion.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockKernel.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockCgroup.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockKernelCgroup.return_value = AsyncMock(
-                evaluate=AsyncMock(return_value=True)
-            )
-            MockRuntime.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            mock_selinux.return_value = True
-            MockSELinuxBoolean.return_value = AsyncMock(
-                evaluate=AsyncMock(return_value=False)
-            )
-            result = await requirements.check_requirements()
-            assert result is False
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "PodmanGraphDriver",
+            "PodmanRuntime",
+            "SELinuxBoolean",
+            "AppArmorProfile",
+            "SysctlValue",
+        ],
+    )
+    async def test_returns_false_on_failure(self, mocks, name):
+        fail(mocks[name])
+        assert await requirements.check_requirements() is False
 
-    async def test_check_requirements_returns_false_on_sysctl_failure(self):
-        with (
-            patch("ceph_devstack.requirements.local_host") as MockLocalHost,
-            patch("ceph_devstack.requirements.PodmanPlatform") as MockPlatform,
-            patch("ceph_devstack.requirements.PodmanGraphDriver") as MockGraph,
-            patch("ceph_devstack.requirements.PodmanVersion") as MockVersion,
-            patch("ceph_devstack.requirements.KernelVersionForOverlay") as MockKernel,
-            patch("ceph_devstack.requirements.CgroupV2") as MockCgroup,
-            patch(
-                "ceph_devstack.requirements.KernelVersionForCgroupV2"
-            ) as MockKernelCgroup,
-            patch("ceph_devstack.requirements.PodmanRuntime") as MockRuntime,
-            patch("ceph_devstack.requirements.host.selinux_enforcing") as mock_selinux,
-            patch("ceph_devstack.requirements.SysctlValue") as MockSysctl,
-        ):
-            MockLocalHost.os_type = MagicMock(return_value="centos")
-            MockPlatform.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockGraph.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockVersion.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockKernel.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockCgroup.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            MockKernelCgroup.return_value = AsyncMock(
-                evaluate=AsyncMock(return_value=True)
-            )
-            MockRuntime.return_value = AsyncMock(evaluate=AsyncMock(return_value=True))
-            mock_selinux.return_value = False
-            MockSysctl.return_value = AsyncMock(evaluate=AsyncMock(return_value=False))
-            result = await requirements.check_requirements()
-            assert result is False
+    async def test_keeps_checking_after_a_failure(self, mocks):
+        # A failure early on must not hide problems found by later checks.
+        fail(mocks["PodmanGraphDriver"])
+        fail(mocks["PodmanRuntime"])
+        assert await requirements.check_requirements() is False
+        mocks["SELinuxBoolean"].return_value.evaluate.assert_called()
+        mocks["AppArmorProfile"].return_value.evaluate.assert_called_once()
+        assert mocks["SysctlValue"].return_value.evaluate.call_count == 4
+
+    async def test_skips_selinux_and_apparmor_when_disabled(self, mocks):
+        mocks["host"].selinux_enforcing.return_value = False
+        mocks["host"].apparmor_enabled.return_value = False
+        assert await requirements.check_requirements() is True
+        mocks["SELinuxBoolean"].assert_not_called()
+        mocks["AppArmorProfile"].assert_not_called()
