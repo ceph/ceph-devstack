@@ -1,4 +1,6 @@
+import json
 import os
+import re
 import sys
 
 from pathlib import Path
@@ -10,6 +12,7 @@ from ceph_devstack.resources.container import Container
 
 
 ARCHIVE_MOUNT_SUFFIX = "" if sys.platform == "darwin" else ":z"
+LOOP_DEVICE_RE = re.compile(r"/dev/loop\d+")
 
 
 class Postgres(Container):
@@ -184,11 +187,23 @@ class TestNode(Container):
         self.loop_device_count = config["containers"]["testnode"].get(
             "loop_device_count", 1
         )
-        self.devices = [self.device_name(i) for i in range(self.loop_device_count)]
+        # Loop devices attached to this testnode's image files. The kernel
+        # picks the numbers, so they are only known after attaching or
+        # after asking losetup (see attached_loop_devices()).
+        self.devices: List[str] = []
 
     @property
     def loop_img_dir(self):
         return (Path(config["data_dir"]) / "disk_images").expanduser()
+
+    @property
+    def loop_images(self) -> List[str]:
+        """Paths of this testnode's backing image files."""
+        first = self.loop_device_count * self.index
+        return [
+            os.path.join(self.loop_img_dir, f"{self.name}-{first + i}")
+            for i in range(self.loop_device_count)
+        ]
 
     @property
     def create_cmd(self):
@@ -252,7 +267,9 @@ class TestNode(Container):
         return volumes
 
     async def create(self):
-        if not await self.exists():
+        if await self.exists():
+            self.devices = await self.attached_loop_devices()
+        else:
             await self.create_loop_devices()
         await super().create()
 
@@ -260,69 +277,94 @@ class TestNode(Container):
         await super().remove()
         await self.remove_loop_devices()
 
-    async def create_loop_devices(self):
-        for device in self.devices:
-            await self.create_loop_device(device)
+    async def attached_loop_devices(self) -> List[str]:
+        """Loop devices currently attached to this testnode's image files.
 
-    async def remove_loop_devices(self):
-        for device in self.devices:
-            await self.remove_loop_device(device)
+        Ownership is decided by backing file, never by device number, so loop
+        devices used by anything else on the host are left alone.
+        """
+        proc = await self.cmd(
+            ["losetup", "--list", "--json", "--output", "NAME,BACK-FILE"],
+            check=True,
+        )
+        assert proc.stdout is not None
+        out = (await proc.stdout.read()).decode().strip()
+        if not out:
+            # losetup prints nothing when no loop devices are attached
+            return []
+        images = set(self.loop_images)
+        images |= {os.path.realpath(image) for image in images}
+        devices = []
+        for entry in json.loads(out).get("loopdevices", []):
+            back_file = (entry.get("back-file") or "").removesuffix(" (deleted)")
+            if back_file in images:
+                devices.append(entry["name"])
+        return devices
 
-    async def create_loop_device(self, device: str):
+    async def detach_loop_devices(self, devices: List[str]):
+        for device in devices:
+            await self.cmd(["sudo", "losetup", "-d", device])
+
+    async def create_loop_devices(self) -> None:
         size = config["containers"]["testnode"]["loop_device_size"]
         os.makedirs(self.loop_img_dir, exist_ok=True)
-        proc = await self.cmd(["lsmod", "|", "grep", "loop"])
+        proc = await self.cmd(["bash", "-c", "lsmod | grep -q loop"])
         if proc and await proc.wait() != 0:
             await self.cmd(["sudo", "modprobe", "loop"])
-        loop_img_name = os.path.join(self.loop_img_dir, self.device_image(device))
-        await self.remove_loop_device(device)
-        device_pos = device.removeprefix("/dev/loop")
-        await self.cmd(
-            [
-                "sudo",
-                "mknod",
-                "-m700",
-                device,
-                "b",
-                "7",
-                device_pos,
-            ],
+        # Leftovers from a crashed or interrupted run
+        await self.detach_loop_devices(await self.attached_loop_devices())
+        attached: List[str] = []
+        try:
+            for loop_img_name in self.loop_images:
+                await self.cmd(
+                    [
+                        "sudo",
+                        "dd",
+                        "if=/dev/null",
+                        f"of={loop_img_name}",
+                        "bs=1",
+                        "count=0",
+                        f"seek={size}",
+                    ],
+                    check=True,
+                )
+                attached.append(await self.attach_loop_device(loop_img_name))
+        except BaseException:
+            await self.detach_loop_devices(attached)
+            raise
+        self.devices = attached
+
+    async def attach_loop_device(self, loop_img_name: str) -> str:
+        # Let the kernel pick a free device: asking for a specific one races
+        # with anything else on the host that sets up loop devices.
+        proc = await self.cmd(
+            ["sudo", "losetup", "--find", "--show", loop_img_name],
             check=True,
         )
-        await self.cmd(
-            ["sudo", "chown", f"{os.getuid()}:{os.getgid()}", device],
-            check=True,
-        )
-        await self.cmd(
-            [
-                "sudo",
-                "dd",
-                "if=/dev/null",
-                f"of={loop_img_name}",
-                "bs=1",
-                "count=0",
-                f"seek={size}",
-            ],
-            check=True,
-        )
-        await self.cmd(["sudo", "losetup", device, loop_img_name], check=True)
-        await self.cmd(["chcon", "-t", "fixed_disk_device_t", device])
+        assert proc.stdout is not None
+        device = (await proc.stdout.read()).decode().strip()
+        if not LOOP_DEVICE_RE.fullmatch(device):
+            raise RuntimeError(
+                f"{self.name}: unexpected losetup output for {loop_img_name}: "
+                f"{device!r}"
+            )
+        try:
+            await self.cmd(
+                ["sudo", "chown", f"{os.getuid()}:{os.getgid()}", device],
+                check=True,
+            )
+            await self.cmd(["chcon", "-t", "fixed_disk_device_t", device])
+        except BaseException:
+            await self.detach_loop_devices([device])
+            raise
+        return device
 
-    async def remove_loop_device(self, device: str):
-        loop_img_name = os.path.join(self.loop_img_dir, self.device_image(device))
-        if os.path.ismount(device):
-            await self.cmd(["umount", device], check=True)
-        if host.path_exists(device):
-            await self.cmd(["sudo", "losetup", "-d", device])
-            await self.cmd(["sudo", "rm", "-f", device], check=True)
-        if host.path_exists(loop_img_name):
-            os.remove(loop_img_name)
-
-    def device_name(self, index: int):
-        return f"/dev/loop{self.loop_device_count * self.index + index}"
-
-    def device_image(self, device: str):
-        return f"{self.name}-{device.removeprefix('/dev/loop')}"
+    async def remove_loop_devices(self):
+        await self.detach_loop_devices(await self.attached_loop_devices())
+        self.devices = []
+        for loop_img_name in self.loop_images:
+            if host.path_exists(loop_img_name):
+                os.remove(loop_img_name)
 
     def _get_available_dmi_mounts(self) -> List[str]:
         """Return volume mount args for DMI files that exist on the host.
